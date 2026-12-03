@@ -9395,17 +9395,66 @@ Distribution successfully installed. It can be launched via 'wsl.exe -d ubuntu-d
         VERIFY_ARE_EQUAL(cgroup, L"0::/non-systemd\n");
     }
 
+    TEST_METHOD(ImportResultTerminalProfileBounds)
+    {
+        wsl::shared::MessageWriter<LX_MINI_INIT_IMPORT_RESULT> message;
+        const std::string profile = R"({"profiles":[]})";
+        message->TerminalProfileSize = static_cast<unsigned int>(profile.size());
+        const auto profileSpan = message.InsertBuffer(message->TerminalProfileIndex, profile.size());
+        std::memcpy(profileSpan.data(), profile.data(), profile.size());
+
+        const auto span = message.Span();
+        const auto readProfile = [&]() {
+            return wsl::shared::string::FromSpan(span, message->TerminalProfileIndex, message->TerminalProfileSize);
+        };
+
+        VERIFY_ARE_EQUAL(profile, std::string{readProfile()});
+
+        const auto profileIndex = message->TerminalProfileIndex;
+        const auto verifyRejected = [&](unsigned int index, unsigned int size) {
+            message->TerminalProfileIndex = index;
+            message->TerminalProfileSize = size;
+            VERIFY_THROWS_SPECIFIC(readProfile(), wil::ResultException, [](const wil::ResultException& e) {
+                return e.GetErrorCode() == E_INVALIDARG;
+            });
+        };
+
+        verifyRejected(static_cast<unsigned int>(span.size() + 1), 0);
+        verifyRejected(static_cast<unsigned int>(span.size()), 1);
+        verifyRejected(profileIndex, static_cast<unsigned int>(span.size() - profileIndex + 1));
+        verifyRejected(std::numeric_limits<unsigned int>::max(), 2);
+        verifyRejected(profileIndex, std::numeric_limits<unsigned int>::max());
+
+        message->TerminalProfileIndex = static_cast<unsigned int>(span.size());
+        message->TerminalProfileSize = 0;
+        VERIFY_IS_TRUE(readProfile().empty());
+    }
+
     TEST_METHOD(WriteInstallLog)
     {
         const auto directory = std::filesystem::current_path() / L"install-log-test";
         VERIFY_IS_TRUE(std::filesystem::create_directory(directory));
         auto cleanup = wil::scope_exit_log(WI_DIAGNOSTICS_INFO, [&]() { std::filesystem::remove_all(directory); });
 
-        const auto verifyRejected = [](const std::filesystem::path& path) {
+        wil::unique_mutex mutex{wsl::windows::common::install::c_installLogMutexName};
+
+        // Windows mutexes are recursive, so try to lock it in a separate thread to verify that it's not locked.
+        const auto verifyReleased = [&]() {
+            const auto acquired = std::async(std::launch::async, [&]() {
+                                      auto lock = mutex.acquire(nullptr, 1000);
+                                      return static_cast<bool>(lock);
+                                  }).get();
+
+            VERIFY_IS_TRUE(acquired);
+        };
+
+        const auto verifyRejected = [&](const std::filesystem::path& path) {
             VERIFY_THROWS_SPECIFIC(
                 wsl::windows::common::install::WriteInstallLogImpl(path.wstring(), "must not be written"),
                 wil::ResultException,
                 [](const wil::ResultException& e) { return e.GetErrorCode() == E_ACCESSDENIED; });
+
+            verifyReleased();
         };
 
         verifyRejected(directory);
@@ -9414,6 +9463,8 @@ Distribution successfully installed. It can be launched via 'wsl.exe -d ubuntu-d
         const auto target = directory / L"target.txt";
         const auto link = directory / L"log.txt";
         wsl::windows::common::install::WriteInstallLogImpl(target.wstring(), "original content");
+        verifyReleased();
+
         const auto original = ReadFileContent(target.wstring());
         VERIFY_IS_TRUE(original.ends_with(L": original content\n"));
 
@@ -9425,6 +9476,7 @@ Distribution successfully installed. It can be launched via 'wsl.exe -d ubuntu-d
         VERIFY_WIN32_BOOL_SUCCEEDED(CreateHardLinkW(link.c_str(), target.c_str(), nullptr));
         verifyRejected(link);
         VERIFY_ARE_EQUAL(original, ReadFileContent(target.wstring()));
+        VERIFY_IS_TRUE(std::filesystem::remove(link));
     }
 
     TEST_METHOD(RingBufferDelimitedStrings)
@@ -9616,5 +9668,58 @@ Distribution successfully installed. It can be launched via 'wsl.exe -d ubuntu-d
             cleanup.release();
         }
     }
+
+    WSL2_TEST_METHOD(DebugShellPipeSecurity)
+    {
+        namespace registry = wsl::windows::common::registry;
+        namespace wslutil = wsl::windows::common::wslutil;
+
+        WslKeepAlive keepAlive;
+
+        const auto token = wil::open_current_access_token();
+        VERIFY_IS_TRUE(wsl::windows::common::security::IsTokenElevated(token.get()));
+
+        const auto tokenInfo = wil::get_token_information<TOKEN_USER>(token.get());
+        const auto parent = registry::OpenLxssMachineKey();
+        const auto pipeName = wslutil::GetDebugShellPipeName(tokenInfo->User.Sid);
+        {
+            const auto key = registry::OpenKey(parent.get(), registry::c_debugShellKey, KEY_READ);
+            VERIFY_IS_TRUE(registry::IsKeyVolatile(key.get()));
+            VERIFY_IS_FALSE(pipeName.empty());
+        }
+
+        keepAlive.Reset();
+        WslShutdown();
+        VERIFY_IS_TRUE(wslutil::GetDebugShellPipeName(tokenInfo->User.Sid).empty());
+
+        keepAlive.Set();
+        const auto restartedPipeName = wslutil::GetDebugShellPipeName(tokenInfo->User.Sid);
+        VERIFY_IS_FALSE(restartedPipeName.empty());
+        VERIFY_ARE_NOT_EQUAL(pipeName, restartedPipeName);
+
+        const auto nonElevatedToken = GetNonElevatedToken(TokenImpersonation);
+        VERIFY_IS_FALSE(wsl::windows::common::security::IsTokenElevated(nonElevatedToken.get()));
+
+        wil::unique_handle primaryToken;
+        VERIFY_WIN32_BOOL_SUCCEEDED(
+            DuplicateTokenEx(nonElevatedToken.get(), TOKEN_ALL_ACCESS, nullptr, SecurityImpersonation, TokenPrimary, &primaryToken));
+
+        // Validate that launching the debug shell with a non-elevated token fails and that the registry key is not accessible.
+        const auto [output, error] = LxsstuLaunchWslAndCaptureOutput(L"--debug-shell", 1, nullptr, primaryToken.get());
+        VERIFY_ARE_EQUAL(wsl::shared::Localization::MessageAdministratorAccessRequiredForDebugShell() + L"\r\n", output);
+        VERIFY_IS_TRUE(error.empty());
+
+        const auto impersonate = wil::impersonate_token(nonElevatedToken.get());
+        for (const REGSAM access : std::array<REGSAM, 6>{KEY_QUERY_VALUE, KEY_READ, KEY_SET_VALUE, KEY_CREATE_SUB_KEY, WRITE_DAC, DELETE})
+        {
+            wil::unique_hkey key;
+            VERIFY_ARE_EQUAL(static_cast<LSTATUS>(ERROR_ACCESS_DENIED), RegOpenKeyExW(parent.get(), registry::c_debugShellKey, 0, access, &key));
+        }
+
+        VERIFY_THROWS_SPECIFIC(wslutil::GetDebugShellPipeName(tokenInfo->User.Sid), wil::ResultException, [](const wil::ResultException& error) {
+            return error.GetErrorCode() == E_ACCESSDENIED;
+        });
+    }
 };
+
 } // namespace UnitTests

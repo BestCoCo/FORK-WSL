@@ -39,6 +39,8 @@ Abstract:
 #include "retryshared.h"
 #include "RingBuffer.h"
 #include "socket.hpp"
+#include "HcsVirtualMachineBackend.h"
+#include "VirtualMachineBackendTestHelpers.h"
 
 #define LXSST_TEST_USERNAME L"kerneltest"
 
@@ -9238,6 +9240,55 @@ Distribution successfully installed. It can be launched via 'wsl.exe -d ubuntu-d
         VERIFY_ARE_EQUAL(exists, std::wstring(L"no"));
     }
 
+    WSL2_TEST_METHOD(RegisterDeviceHostRejectsMismatchedPid)
+    {
+        SKIP_TEST_ARM64();
+
+        struct MockDeviceHost
+            : Microsoft::WRL::RuntimeClass<Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, IVmDeviceHost, ICallingProcessInfo>
+        {
+            IFACEMETHOD(OpenCallerProcessHandle)(DWORD DesiredAccess, HANDLE* CallerProcessHandle) override
+            {
+                *CallerProcessHandle = OpenProcess(DesiredAccess, FALSE, GetCurrentProcessId());
+                RETURN_LAST_ERROR_IF(!*CallerProcessHandle);
+                m_callerProcessOpened = true;
+                return S_OK;
+            }
+
+            IFACEMETHOD(GetDeviceInstance)(REFGUID, REFGUID, IUnknown** DeviceInstance) override
+            {
+                *DeviceInstance = nullptr;
+                return E_NOTIMPL;
+            }
+
+            bool m_callerProcessOpened = false;
+        };
+
+        const auto request = VirtualMachineBackendTestHelpers::CreateRunnableRequest();
+        const auto backend = HcsVirtualMachineBackend::Create(request);
+        const auto vmId = wsl::shared::string::GuidToString<wchar_t>(request.Identity.VmId, wsl::shared::string::GuidToStringFlags::None);
+
+        const auto proxy =
+            wil::MakeOrThrow<DeviceHostProxy>(vmId, wsl::windows::common::hcs::GetRuntimeId(backend->GetComputeSystemHandle()));
+
+        const auto host = wil::MakeOrThrow<MockDeviceHost>();
+
+        // CoSwitchCallContext returns borrowed pointers without adding a reference.
+        IUnknown* previousContext = nullptr;
+        VERIFY_SUCCEEDED(CoSwitchCallContext(static_cast<ICallingProcessInfo*>(host.Get()), &previousContext));
+
+        auto restoreContext = wil::scope_exit([&]() {
+            IUnknown* context = nullptr;
+            LOG_IF_FAILED(CoSwitchCallContext(previousContext, &context));
+        });
+
+        // N.B. Using 0 because it cannot be the actual's caller's PID.
+        UINT64 ipcSectionHandle = 0;
+        VERIFY_ARE_EQUAL(E_ACCESSDENIED, proxy->RegisterDeviceHost(host.Get(), 0, &ipcSectionHandle));
+        VERIFY_IS_TRUE(host->m_callerProcessOpened);
+        VERIFY_ARE_EQUAL(UINT64{0}, ipcSectionHandle);
+    }
+
     TEST_METHOD(ConsoleState_SetOutputCodePageUtf8)
     {
         // 437 (OEM-US) and 850 (OEM Multilingual) are built-in Windows code pages that are always
@@ -9388,6 +9439,39 @@ Distribution successfully installed. It can be launched via 'wsl.exe -d ubuntu-d
             message->EntriesIndex = 0;
             verifyEntries("<empty>");
         }
+    }
+
+    TEST_METHOD(TokenIntegrityLevelElevation)
+    {
+        using wsl::windows::common::security::GetUserBasicIntegrityLevel;
+        using wsl::windows::common::security::IsIntegrityLevelElevated;
+        using wsl::windows::common::security::IsTokenElevated;
+
+        VERIFY_IS_FALSE(IsIntegrityLevelElevated(SECURITY_MANDATORY_UNTRUSTED_RID));
+        VERIFY_IS_FALSE(IsIntegrityLevelElevated(SECURITY_MANDATORY_LOW_RID));
+        VERIFY_IS_FALSE(IsIntegrityLevelElevated(SECURITY_MANDATORY_MEDIUM_RID));
+        VERIFY_IS_FALSE(IsIntegrityLevelElevated(SECURITY_MANDATORY_MEDIUM_PLUS_RID));
+        VERIFY_IS_TRUE(IsIntegrityLevelElevated(SECURITY_MANDATORY_HIGH_RID));
+        VERIFY_IS_TRUE(IsIntegrityLevelElevated(SECURITY_MANDATORY_SYSTEM_RID));
+        VERIFY_IS_TRUE(IsIntegrityLevelElevated(SECURITY_MANDATORY_PROTECTED_PROCESS_RID));
+
+        const auto token = wil::open_current_access_token(TOKEN_QUERY | TOKEN_DUPLICATE);
+        VERIFY_ARE_EQUAL(IsIntegrityLevelElevated(GetUserBasicIntegrityLevel(token.get())), IsTokenElevated(token.get()));
+
+        wil::unique_handle lowToken;
+        constexpr DWORD access = TOKEN_QUERY | TOKEN_ADJUST_DEFAULT;
+        const auto ok = ::DuplicateTokenEx(token.get(), access, nullptr, SecurityImpersonation, TokenImpersonation, &lowToken);
+        VERIFY_WIN32_BOOL_SUCCEEDED(ok);
+
+        auto [lowSid, lowSidBuffer] =
+            wsl::windows::common::security::CreateSid(SECURITY_MANDATORY_LABEL_AUTHORITY, SECURITY_MANDATORY_LOW_RID);
+        TOKEN_MANDATORY_LABEL label{};
+        label.Label.Attributes = SE_GROUP_INTEGRITY;
+        label.Label.Sid = lowSid;
+        VERIFY_WIN32_BOOL_SUCCEEDED(::SetTokenInformation(lowToken.get(), TokenIntegrityLevel, &label, sizeof(label)));
+
+        VERIFY_ARE_EQUAL(static_cast<DWORD>(SECURITY_MANDATORY_LOW_RID), GetUserBasicIntegrityLevel(lowToken.get()));
+        VERIFY_IS_FALSE(IsTokenElevated(lowToken.get()));
     }
 
     WSL2_TEST_METHOD(SystemdBootTimeout)
